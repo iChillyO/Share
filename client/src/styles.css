@@ -1,0 +1,72 @@
+.App {
+  font-family: Arial, sans-serif;
+  background: #f6f7fb;
+  min-height: 100vh;
+}
+.main-content {
+  max-width: 600px;
+  margin: 40px auto;
+  background: white;
+  border-radius: 10px;
+  padding: 32px 24px;
+  box-shadow: 0 2px 18px #00000010;
+}
+.upload-button {
+  background: #5a88f0;
+  color: white;
+  border: none;
+  padding: 12px 32px;
+  border-radius: 5px;
+  font-size: 1rem;
+  margin-bottom: 24px;
+  cursor: pointer;
+}
+.upload-button:hover {
+  background: #3a6edb;
+}
+.file-list-container {
+  margin-top: 40px;
+}
+.file-list-container ul {
+  list-style: none;
+  padding: 0;
+}
+.file-list-container li {
+  margin-bottom: 8px;
+}
+.upload-popup-overlay {
+  position: fixed;
+  top: 0; left: 0; width: 100vw; height: 100vh;
+  background: #0008;
+  z-index: 100;
+  display: flex; align-items: center; justify-content: center;
+}
+.upload-popup-content {
+  background: white;
+  padding: 32px 24px;
+  border-radius: 10px;
+  max-width: 400px;
+  width: 100%;
+  box-shadow: 0 2px 18px #00000040;
+  position: relative;
+}
+.upload-popup-header {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 18px;
+}
+.upload-popup-header h2 {
+  margin: 0;
+}
+.upload-popup-header .close {
+  background: transparent;
+  border: none;
+  font-size: 1.4rem;
+  color: #555;
+  cursor: pointer;
+}
+.upload-area {
+  margin-bottom: 18px;
+}
+.dragging {
+  background: #e0ebff;
+}
