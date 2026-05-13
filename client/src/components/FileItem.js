@@ -41,38 +41,51 @@ const FileItem = React.forwardRef(({ item, viewMode, onOpen, onContext, onMove, 
 
   const icon = item.isFolder ? (
     <Folder
-      size={viewMode === "grid" ? 48 : 20}
-      className="text-yellow-500 fill-yellow-500/10 group-hover:scale-110 transition-transform duration-300"
+      size={viewMode === "grid" ? 40 : 18}
+      className="text-amber-500 fill-amber-500/10 group-hover:scale-105 transition-transform duration-300"
     />
   ) : (
     <FileIcon
       ext={item.name.split(".").pop().toLowerCase()}
-      size={viewMode === "grid" ? 40 : 20}
+      size={viewMode === "grid" ? 36 : 18}
     />
   );
 
+  // List View
   if (viewMode === "list") {
     return (
       <div
         ref={ref}
         draggable
         onDragStart={handleDragStart}
+        onDragOver={handleDragOver}
+        onDragLeave={() => setIsOver(false)}
+        onDrop={handleDrop}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
         onContextMenu={(e) => onContext(e, item)}
-        className={`file-item flex items-center gap-4 px-4 py-2.5 rounded-xl hover:bg-white dark:hover:bg-slate-800 transition-all cursor-pointer group border border-transparent hover:border-slate-100 dark:hover:border-slate-700 ${isOver || isSelected ? "bg-primary-50 dark:bg-primary-900/20 border-primary-500 shadow-lg ring-1 ring-primary-500" : ""}`}
+        className={`file-item flex items-center gap-3 px-4 py-2.5 rounded-xl transition-all duration-150 cursor-pointer group
+          ${isSelected
+            ? "bg-primary-50 dark:bg-primary-950/30 border border-primary-200 dark:border-primary-800 shadow-sm"
+            : isOver
+            ? "bg-primary-50 dark:bg-primary-950/20 border border-primary-300"
+            : "border border-transparent hover:bg-surface-100 dark:hover:bg-surface-800/50"
+          }`}
       >
-        {icon}
-        <span className="text-xs font-bold dark:text-slate-200 flex-1 truncate">
+        <div className="w-8 h-8 flex items-center justify-center rounded-lg bg-surface-100 dark:bg-surface-800 group-hover:bg-surface-200 dark:group-hover:bg-surface-700 transition-colors">
+          {icon}
+        </div>
+        <span className="text-sm font-medium text-surface-700 dark:text-surface-200 flex-1 truncate">
           {item.name}
         </span>
-        <span className="text-[10px] text-slate-400 font-black uppercase opacity-0 group-hover:opacity-100 transition-opacity">
+        <span className="text-xs text-surface-400 font-medium opacity-0 group-hover:opacity-100 transition-opacity">
           {!item.isFolder && formatBytes(item.size)}
         </span>
       </div>
     );
   }
 
+  // Details View
   if (viewMode === "details") {
     return (
       <div
@@ -85,42 +98,68 @@ const FileItem = React.forwardRef(({ item, viewMode, onOpen, onContext, onMove, 
         onContextMenu={(e) => onContext(e, item)}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
-        className={`flex items-center px-4 py-2.5 rounded-xl hover:bg-white dark:hover:bg-slate-800 transition-all cursor-pointer border border-transparent hover:border-slate-100 dark:hover:border-slate-700 ${isOver || isSelected ? "bg-primary-50 dark:bg-primary-900/20 border-primary-500 shadow-lg ring-1 ring-primary-500" : ""}`}
+        className={`file-item flex items-center px-4 py-3 rounded-xl transition-all duration-150 cursor-pointer group
+          ${isSelected
+            ? "bg-primary-50 dark:bg-primary-950/30 border border-primary-200 dark:border-primary-800 shadow-sm"
+            : isOver
+            ? "bg-primary-50 dark:bg-primary-950/20 border border-primary-300"
+            : "border border-transparent hover:bg-surface-100 dark:hover:bg-surface-800/50"
+          }`}
       >
-        <div className="flex-[4] flex items-center gap-4 truncate text-xs font-bold dark:text-slate-200 leading-none">
-          {icon} {item.name}
+        <div className="flex-[4] flex items-center gap-3 truncate">
+          <div className="w-8 h-8 flex items-center justify-center rounded-lg bg-surface-100 dark:bg-surface-800 shrink-0">
+            {icon}
+          </div>
+          <span className="text-sm font-medium text-surface-700 dark:text-surface-200 truncate">
+            {item.name}
+          </span>
         </div>
-        <div className="flex-1 text-center text-slate-400 font-black uppercase text-[10px]">
+        <div className="flex-1 text-center text-xs text-surface-400 font-medium">
           {!item.isFolder ? formatBytes(item.size) : "--"}
         </div>
-        <div className="flex-1 text-right text-slate-400 text-[10px] font-medium tracking-tight">
+        <div className="flex-1 text-right text-xs text-surface-400">
           {new Date(item.createdAt).toLocaleDateString()}
         </div>
       </div>
     );
   }
 
+  // Grid View (default)
   return (
     <motion.div
       ref={ref}
       draggable
       onDragStart={handleDragStart}
-      className={`file-item card p-5 flex flex-col items-center gap-3 group cursor-pointer hover:border-primary-500 dark:hover:border-primary-700 transition-all ${isOver || isSelected ? "ring-2 ring-primary-500 bg-primary-50 dark:bg-primary-900/10 shadow-2xl" : ""}`}
+      onDragOver={handleDragOver}
+      onDragLeave={() => setIsOver(false)}
+      onDrop={handleDrop}
+      layout
+      initial={{ opacity: 0, scale: 0.95 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.95 }}
+      transition={{ duration: 0.15 }}
+      className={`file-item p-4 flex flex-col items-center gap-3 group cursor-pointer rounded-2xl border transition-all duration-200
+        ${isSelected
+          ? "bg-primary-50 dark:bg-primary-950/30 border-primary-200 dark:border-primary-800 shadow-md"
+          : isOver
+          ? "bg-primary-50 dark:bg-primary-950/20 border-primary-300 shadow-md"
+          : "bg-white dark:bg-surface-800/60 border-surface-200/60 dark:border-surface-700/40 hover:border-surface-300 dark:hover:border-surface-600 hover:shadow-soft"
+        }`}
       onClick={handleClick}
       onDoubleClick={handleDoubleClick}
       onContextMenu={(e) => onContext(e, item)}
     >
-      <div className="w-16 h-16 flex items-center justify-center group-hover:scale-110 transition-transform duration-500">
+      <div className="w-14 h-14 flex items-center justify-center rounded-xl bg-surface-50 dark:bg-surface-900/50 group-hover:bg-surface-100 dark:group-hover:bg-surface-800 transition-all duration-300 group-hover:scale-105">
         {icon}
       </div>
       <span
-        className="text-xs font-bold dark:text-slate-200 truncate w-full text-center px-1"
+        className="text-xs font-medium text-surface-700 dark:text-surface-300 truncate w-full text-center px-1 leading-tight"
         title={item.name}
       >
         {item.name}
       </span>
       {!item.isFolder && (
-        <span className="text-[9px] text-slate-400 font-black uppercase tracking-tighter opacity-60">
+        <span className="text-[10px] text-surface-400 font-medium">
           {formatBytes(item.size)}
         </span>
       )}

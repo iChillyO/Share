@@ -1,6 +1,14 @@
-// ---------------------------------------------------------------- //
-//                  filehost-server/server.js                       //
-// ---------------------------------------------------------------- //
+/**
+ * Share - File Hosting Server
+ * 
+ * A fast, modern Node.js file server with support for:
+ * - File & folder CRUD operations
+ * - Chunked uploads for large files
+ * - Batch uploads for multiple small files
+ * - Zip downloads (single folder or multi-select)
+ * - Copy, move, rename operations
+ * - Static file serving with compression
+ */
 
 const express = require("express");
 const cors = require("cors");
@@ -13,564 +21,593 @@ const compression = require("compression");
 const archiver = require("archiver");
 const crypto = require("crypto");
 
-const app = express();
+// ─── Configuration ────────────────────────────────────────────────────────────
+
 const PORT = process.env.PORT || 3001;
+const UPLOAD_DIR = path.join(__dirname, "uploads");
+const TEMP_DIR = path.join(__dirname, "temp_chunks");
+const CLIENT_BUILD = path.join(__dirname, "../client/build");
+const CHUNK_ASSEMBLY_CONCURRENCY = 4;
 
-// --- Configuration ---
-const TEMP_CHUNK_DIR = path.join(__dirname, "temp_chunks");
-const FINAL_UPLOAD_DIR = path.join(__dirname, "public");
-const CLIENT_BUILD_DIR = path.join(__dirname, "../filehost-client/build");
+// ─── App Setup ────────────────────────────────────────────────────────────────
 
-// --- Middleware ---
+const app = express();
+
+// Middleware
 app.use(compression({
   filter: (req, res) => {
     if (req.url.includes("/api/upload")) return false;
-    if (req.headers['x-no-compression']) return false;
     return compression.filter(req, res);
-  }
+  },
+  level: 6,
 }));
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
 
-const dirCache = new Set();
+// Static file serving
+app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "1d" }));
 
-// Serve files from the 'public' directory
-app.use("/uploads", express.static(FINAL_UPLOAD_DIR));
-
-// Serve the React frontend build
-if (fsSync.existsSync(CLIENT_BUILD_DIR)) {
-  app.use(express.static(CLIENT_BUILD_DIR));
+if (fsSync.existsSync(CLIENT_BUILD)) {
+  app.use(express.static(CLIENT_BUILD));
 }
 
-// --- Initial Setup ---
-fsSync.mkdirSync(TEMP_CHUNK_DIR, { recursive: true });
-fsSync.mkdirSync(FINAL_UPLOAD_DIR, { recursive: true });
+// Ensure directories exist
+fsSync.mkdirSync(TEMP_DIR, { recursive: true });
+fsSync.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-// --- Helper Functions ---
+// ─── Utilities ────────────────────────────────────────────────────────────────
 
-// Encode relative path to ID (Base64URL)
+/** Encode a relative path to a URL-safe Base64 ID */
 const encodeId = (relPath) => {
-    if (!relPath || relPath === ".") return "";
-    return Buffer.from(relPath).toString('base64url');
+  if (!relPath || relPath === ".") return "";
+  return Buffer.from(relPath).toString("base64url");
 };
 
-// Decode ID to relative path (Base64URL) + Security Check
+/** Decode a Base64 ID back to a relative path (with security checks) */
 const decodeId = (id) => {
-    if (!id) return "";
-    try {
-        const decoded = Buffer.from(id, 'base64url').toString('utf-8');
-        // Security: Prevent traversal
-        if (decoded.includes("..") || path.isAbsolute(decoded)) {
-            throw new Error("Invalid path");
-        }
-        return decoded;
-    } catch (e) {
-        return "";
+  if (!id) return "";
+  try {
+    const decoded = Buffer.from(id, "base64url").toString("utf-8");
+    if (decoded.includes("..") || path.isAbsolute(decoded)) {
+      throw new Error("Invalid path: traversal detected");
     }
+    return decoded;
+  } catch {
+    return "";
+  }
 };
 
-// Get file info object
-const getFileInfo = async (relPath) => {
+/** Resolve a relative path to its absolute physical path */
+const toPhysicalPath = (relPath) => {
+  if (!relPath) return UPLOAD_DIR;
+  if (relPath.includes("..")) throw new Error("Path traversal blocked");
+  return path.join(UPLOAD_DIR, relPath);
+};
+
+/** Simple request logger */
+const log = (method, url, status = 200) => {
+  const color = status >= 400 ? "\x1b[31m" : "\x1b[32m";
+  console.log(`${color}${method}\x1b[0m ${url} \x1b[90m${status}\x1b[0m`);
+};
+
+/** Generate a unique collision-safe filename */
+const getUniqueName = async (dir, baseName) => {
+  let name = baseName;
+  let counter = 1;
+  while (true) {
     try {
-        const fullPath = path.join(FINAL_UPLOAD_DIR, relPath);
-        const stats = await fs.stat(fullPath);
-        return {
-            id: encodeId(relPath),
-            name: path.basename(relPath),
-            isFolder: stats.isDirectory(),
-            size: stats.size,
-            createdAt: stats.birthtime.toISOString(),
-            parentId: relPath.includes(path.sep) ? encodeId(path.dirname(relPath)) : null,
-            // Helper for client logic that expects parentId to be null for root items
-            // If relPath is just "file.txt", dirname is "." (or empty depending on impl), 
-            // encodeId(".") should return "" or null equivalent?
-            // Let's standardise: Root items have parentId: null
-        };
-    } catch (e) {
-        return null;
+      await fs.access(path.join(dir, name));
+      const ext = path.extname(baseName);
+      const nameNoExt = path.basename(baseName, ext);
+      name = `${nameNoExt} (${counter})${ext}`;
+      counter++;
+    } catch {
+      return name;
     }
+  }
 };
 
-// Helper to resolve physical path safely
-const getPhysicalPath = (relPath) => {
-    if (!relPath) return FINAL_UPLOAD_DIR;
-    // Security check again just in case
-    if (relPath.includes("..")) throw new Error("Security Error");
-    return path.join(FINAL_UPLOAD_DIR, relPath);
+// Dir cache for faster multer destination lookups
+const dirCache = new Set();
+const ensureDir = (dirPath) => {
+  if (!dirCache.has(dirPath)) {
+    fsSync.mkdirSync(dirPath, { recursive: true });
+    dirCache.add(dirPath);
+  }
 };
 
+// ─── Multer Configurations ────────────────────────────────────────────────────
 
-// --- Multer Setup ---
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, TEMP_CHUNK_DIR),
+// Chunk upload storage (temp directory)
+const chunkStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, TEMP_DIR),
   filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, `chunk-${uniqueSuffix}`);
+    const suffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
+    cb(null, `chunk-${suffix}`);
   },
 });
-const upload = multer({ storage });
+const chunkUpload = multer({ storage: chunkStorage });
 
-// High-speed direct storage (No intermediate move)
+// Direct upload storage (final destination)
 const directStorage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        try {
-            const { parentId } = req.body;
-            let relativePath = file.originalname;
-            
-            // Map file to its relative path using the indexed field name
-            if (file.fieldname.startsWith("file_")) {
-                const index = file.fieldname.split("_")[1];
-                relativePath = req.body[`path_${index}`] || file.originalname;
-            } else if (req.body.relativePath) {
-                relativePath = req.body.relativePath;
-            }
+  destination: (req, file, cb) => {
+    try {
+      const { parentId } = req.body;
+      let relativePath = file.originalname;
 
-            const targetParentRelPath = parentId ? decodeId(parentId) : "";
-            let relativeDir = "";
-            const parts = relativePath.split(/[/\\]/).filter(p => p && p !== ".");
-            parts.pop(); 
-            if (parts.length > 0) {
-                relativeDir = parts.map(p => sanitize(p)).join(path.sep);
-            }
-            
-            const targetDir = relativeDir 
-                ? path.join(getPhysicalPath(targetParentRelPath), relativeDir)
-                : getPhysicalPath(targetParentRelPath);
+      if (file.fieldname.startsWith("file_")) {
+        const index = file.fieldname.split("_")[1];
+        relativePath = req.body[`path_${index}`] || file.originalname;
+      } else if (req.body.relativePath) {
+        relativePath = req.body.relativePath;
+      }
 
-            if (!dirCache.has(targetDir)) {
-                fsSync.mkdirSync(targetDir, { recursive: true });
-                dirCache.add(targetDir);
-            }
-            cb(null, targetDir);
-        } catch (e) {
-            cb(e);
-        }
-    },
-    filename: (req, file, cb) => {
-        cb(null, sanitize(file.originalname || "unnamed"));
-    },
+      const targetParent = parentId ? decodeId(parentId) : "";
+      const parts = relativePath.split(/[/\\]/).filter(p => p && p !== ".");
+      parts.pop(); // Remove filename
+
+      const relativeDir = parts.length > 0
+        ? parts.map(p => sanitize(p)).join(path.sep)
+        : "";
+
+      const targetDir = relativeDir
+        ? path.join(toPhysicalPath(targetParent), relativeDir)
+        : toPhysicalPath(targetParent);
+
+      ensureDir(targetDir);
+      cb(null, targetDir);
+    } catch (e) {
+      cb(e);
+    }
+  },
+  filename: (req, file, cb) => {
+    cb(null, sanitize(file.originalname || "unnamed"));
+  },
 });
 const directUpload = multer({ storage: directStorage });
 
-const getChunkFilePaths = async (dir, fileName) => {
-    try {
-        const files = await fs.readdir(dir);
-        return files
-            .filter(f => f.startsWith(`${fileName}.part`))
-            .sort((a, b) => {
-                const partA = parseInt(a.split('.part')[1], 10);
-                const partB = parseInt(b.split('.part')[1], 10);
-                return partA - partB;
-            });
-    } catch { return []; }
-};
+// ─── API Routes ───────────────────────────────────────────────────────────────
 
-// --- Routes ---
-
-// List Files
+/**
+ * GET /api/files
+ * List files in a directory
+ */
 app.get("/api/files", async (req, res) => {
-    try {
-        const parentId = req.query.folderId;
-        const relPath = parentId ? decodeId(parentId) : "";
-        const physicalPath = getPhysicalPath(relPath);
+  try {
+    const parentId = req.query.folderId;
+    const relPath = parentId ? decodeId(parentId) : "";
+    const physicalPath = toPhysicalPath(relPath);
 
-        const items = await fs.readdir(physicalPath, { withFileTypes: true });
-        
-        const fileList = [];
-        for (const item of items) {
-            if (item.name.startsWith(".")) continue; // Skip hidden
-            const itemRelPath = path.join(relPath, item.name);
-            
-            // Build simple object first, stat later/lazy? 
-            // Need stats for size/date.
-            try {
-                const stats = await fs.stat(path.join(physicalPath, item.name));
-                fileList.push({
-                    id: encodeId(itemRelPath),
-                    name: item.name,
-                    isFolder: item.isDirectory(),
-                    size: stats.size,
-                    createdAt: stats.birthtime.toISOString(),
-                    parentId: parentId || null,
-                     url: `/download/${item.name}` // Legacy URL support?
-                });
-            } catch (e) { }
-        }
+    const entries = await fs.readdir(physicalPath, { withFileTypes: true });
+    const fileList = [];
 
-        // Sort: Folders first, then new
-        fileList.sort((a, b) => {
-            if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
-            return new Date(b.createdAt) - new Date(a.createdAt);
-        });
-
-        res.json(fileList);
-    } catch (e) {
-        console.error("List files error:", e);
-        res.status(404).json({ error: "Folder not found" });
-    }
-});
-
-// Breadcrumbs
-app.get("/api/folder-path/:id", async (req, res) => {
-    const id = req.params.id;
-    if (!id) return res.json([]);
-
-    try {
-        const relPath = decodeId(id);
-        const parts = relPath.split(path.sep);
-        const breadcrumbs = [];
-        
-        // Build path cumulatively
-        let currentPath = "";
-        for (let i = 0; i < parts.length; i++) {
-            currentPath = i === 0 ? parts[i] : path.join(currentPath, parts[i]);
-            // Avoid adding "undefined" or empty parts
-            if (!parts[i]) continue; 
-            
-            breadcrumbs.push({
-                id: encodeId(currentPath),
-                name: parts[i],
-                // We could fetch correct capitalization from disk if we wanted strict correctness, 
-                // but path parts usually match.
-            });
-        }
-        
-        // Client expects [Root, ...Parents, Current]. 
-        // Our logic above produces [Grandparent, Parent, Current].
-        // "Root" is handled by client usually.
-        // We return strict ancestors + current.
-        res.json(breadcrumbs);
-    } catch (e) {
-        res.status(500).json([]);
-    }
-});
-
-
-// Create Folder
-app.post("/api/folders", async (req, res) => {
-    const { name, parentId } = req.body;
-    try {
-        const parentRelPath = parentId ? decodeId(parentId) : "";
-        const newFolderPath = path.join(getPhysicalPath(parentRelPath), sanitize(name));
-        
-        await fs.mkdir(newFolderPath);
-        
-        // Return new folder object
-        const stats = await fs.stat(newFolderPath);
-        const relPath = path.join(parentRelPath, sanitize(name));
-        
-        res.json({
-            id: encodeId(relPath),
-            name: sanitize(name),
-            isFolder: true,
-            parentId: parentId || null,
-            createdAt: stats.birthtime.toISOString()
-        });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Rename
-app.patch("/api/files/:id/rename", async (req, res) => {
-    const { name } = req.body;
-    const id = req.params.id;
-    try {
-        const oldRelPath = decodeId(id);
-        const parentRelPath = path.dirname(oldRelPath);
-        // Special case: if at root, dirname is "."
-        const physicalParent = getPhysicalPath(parentRelPath === "." ? "" : parentRelPath);
-        
-        const oldPath = path.join(physicalParent, path.basename(oldRelPath));
-        const newPath = path.join(physicalParent, sanitize(name));
-        
-        await fs.rename(oldPath, newPath);
-        res.json({ success: true });
-    } catch (e) {
-        console.error("Rename Error:", e.message, req.params.id, req.body.name);
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Move
-app.patch("/api/files/:id/move", async (req, res) => {
-    const { parentId } = req.body; // Target Folder ID
-    const id = req.params.id; // Source ID
-    try {
-        const sourceRelPath = decodeId(id);
-        const targetParentRelPath = parentId ? decodeId(parentId) : "";
-        
-        const sourcePath = getPhysicalPath(sourceRelPath);
-        const targetPath = path.join(getPhysicalPath(targetParentRelPath), path.basename(sourceRelPath));
-        
-        // Prevent moving into self
-        if (targetParentRelPath.startsWith(sourceRelPath)) {
-            return res.status(400).json({ error: "Cannot move folder into itself" });
-        }
-
-        await fs.rename(sourcePath, targetPath);
-        res.json({ success: true });
-    } catch (e) {
-        console.error(e);
-        res.status(500).json({ error: "Move failed" });
-    }
-});
-
-// Delete
-app.delete("/api/files/:id", async (req, res) => {
-    const id = req.params.id;
-    try {
-        const relPath = decodeId(id);
-        const physicalPath = getPhysicalPath(relPath);
-        await fs.rm(physicalPath, { recursive: true, force: true });
-        res.json({ success: true });
-    } catch (e) {
-        res.status(500).json({ error: "Delete failed" });
-    }
-});
-
-// Direct Upload (Batch support, high speed)
-app.post("/api/upload", directUpload.any(), async (req, res) => {
-    if (!req.files || req.files.length === 0) return res.status(400).json({ error: "No files uploaded" });
-    console.log(`Upload received: ${req.files.length} file(s)`);
-    res.status(201).json({ message: "Upload complete" });
-});
-
-// Upload Chunk
-app.post("/api/upload-chunk", upload.single("chunk"), async (req, res) => {
-    const { originalname, totalChunks, chunkIndex, parentId, uploadId, relativePath } = req.body;
-    if (!req.file) return res.status(400).json({ error: "No chunk uploaded" });
-
-    const safeOriginalName = sanitize(originalname);
-    const sessionToken = uploadId || crypto.createHash('md5').update(`${safeOriginalName}-${parentId}`).digest('hex');
-    const chunkDir = path.join(TEMP_CHUNK_DIR, sessionToken);
-
-    try {
-        await fs.mkdir(chunkDir, { recursive: true });
-        const chunkPath = path.join(chunkDir, `part-${chunkIndex}`);
-        await fs.rename(req.file.path, chunkPath);
-        
-        // Count parts in this specific directory (fast)
-        const files = await fs.readdir(chunkDir);
-        
-        if (files.length === Number(totalChunks)) {
-             // Use setImmediate to not block the response
-             setImmediate(async () => {
-                 try {
-                     const targetParentRelPath = parentId ? decodeId(parentId) : "";
-                     let relativeDir = "";
-                     if (relativePath) {
-                        const parts = relativePath.split('/').filter(p => p && p !== ".");
-                        parts.pop(); // Remove filename
-                        if (parts.length > 0) {
-                            relativeDir = parts.map(p => sanitize(p)).join(path.sep);
-                        }
-                     }
-
-                     const targetDir = relativeDir 
-                        ? path.join(getPhysicalPath(targetParentRelPath), relativeDir)
-                        : getPhysicalPath(targetParentRelPath);
-
-                     if (relativeDir) {
-                         await fs.mkdir(targetDir, { recursive: true });
-                     }
-
-                     const finalPath = path.join(targetDir, safeOriginalName);
-                     
-                     // Optimization: If only 1 chunk, just rename/move it
-                     if (Number(totalChunks) === 1) {
-                         await fs.rename(path.join(chunkDir, "part-0"), finalPath);
-                     } else {
-                         // Assemble
-                         const writeStream = fsSync.createWriteStream(finalPath);
-                         for (let i = 0; i < Number(totalChunks); i++) {
-                             const partPath = path.join(chunkDir, `part-${i}`);
-                             const content = await fs.readFile(partPath);
-                             writeStream.write(content);
-                             await fs.unlink(partPath).catch(() => {});
-                         }
-                         writeStream.end();
-                     }
-                     
-                     // Cleanup chunk directory
-                     await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
-                     console.log(`Assembled ${safeOriginalName}`);
-                 } catch (e) {
-                     console.error("Assembly failed", e);
-                 }
-             });
-             return res.status(201).json({ message: "Assembly started" });
-        }
-        
-        res.status(200).json({ message: "Chunk uploaded" });
-    } catch(e) {
-        console.error("Upload error:", e);
-        res.status(500).json({ error: "Upload failed" });
-    }
-});
-
-// STATUS (Optional, for Resume) - Skipping for brevity/complexity matching request level
-app.get("/api/upload-status/:fileName", async (req, res) => {
-    res.json({ uploadedChunks: [] }); // Disable resume for now or impl later
-});
-
-// Copy
-app.post("/api/files/copy", async (req, res) => {
-    const { itemIds, targetParentId } = req.body;
-    try {
-        const targetRelPath = targetParentId ? decodeId(targetParentId) : "";
-        const targetDir = getPhysicalPath(targetRelPath);
-
-        for (const id of itemIds) {
-            const sourceRelPath = decodeId(id);
-            const sourcePath = getPhysicalPath(sourceRelPath);
-            const baseName = path.basename(sourceRelPath);
-            
-            // Name collision handling
-            let newName = baseName;
-            let counter = 1;
-            while (true) {
-                try {
-                    await fs.access(path.join(targetDir, newName));
-                    const ext = path.extname(baseName);
-                    const nameNoExt = path.basename(baseName, ext);
-                    newName = `${nameNoExt} - Copy ${counter}${ext}`;
-                    counter++;
-                } catch { break; }
-            }
-            
-            await fs.cp(sourcePath, path.join(targetDir, newName), { recursive: true });
-        }
-        res.json({ success: true });
-    } catch (e) {
-        res.status(500).json({ error: "Copy failed" });
-    }
-});
-
-// Download Helpers
-const getZipFileList = async (items) => {
-    const entries = [];
-    const processItem = async (relPath, archiveBase) => {
-        const fullPath = getPhysicalPath(relPath);
-        try {
-            const stats = await fs.stat(fullPath);
-            const name = path.basename(relPath);
-            const archivePath = archiveBase ? path.join(archiveBase, name) : name;
-            
-            if (stats.isDirectory()) {
-                const children = await fs.readdir(fullPath);
-                for (const child of children) {
-                    await processItem(path.join(relPath, child), archivePath);
-                }
-            } else {
-                entries.push({
-                    physicalPath: fullPath,
-                    archivePath: archivePath.replace(/\\/g, '/'),
-                    size: stats.size
-                });
-            }
-        } catch {}
-    };
-
-    for (const item of items) {
-        // item: { id }
-        const relPath = decodeId(item.id);
-        await processItem(relPath, "");
-    }
-    return entries;
-};
-
-const calculateTotalZipSize = (entries) => {
-    let total = 22; 
     for (const entry of entries) {
-        const nameLen = Buffer.byteLength(entry.archivePath);
-        total += 30 + nameLen + entry.size + 16;
-        total += 46 + nameLen;
-    }
-    return total;
-};
+      if (entry.name.startsWith(".")) continue;
 
-// Download Folder (Zip)
+      try {
+        const stats = await fs.stat(path.join(physicalPath, entry.name));
+        const itemRelPath = relPath ? path.join(relPath, entry.name) : entry.name;
+
+        fileList.push({
+          id: encodeId(itemRelPath),
+          name: entry.name,
+          isFolder: entry.isDirectory(),
+          size: stats.size,
+          createdAt: stats.birthtime.toISOString(),
+          parentId: parentId || null,
+        });
+      } catch {
+        // Skip files that can't be stat'd
+      }
+    }
+
+    // Sort: folders first, then by date (newest first)
+    fileList.sort((a, b) => {
+      if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+
+    log("GET", `/api/files${parentId ? `?folderId=${parentId.slice(0, 8)}...` : ""}`);
+    res.json(fileList);
+  } catch (e) {
+    log("GET", "/api/files", 404);
+    res.status(404).json({ error: "Folder not found" });
+  }
+});
+
+/**
+ * GET /api/folder-path/:id
+ * Get breadcrumb path for a folder
+ */
+app.get("/api/folder-path/:id", async (req, res) => {
+  const { id } = req.params;
+  if (!id) return res.json([]);
+
+  try {
+    const relPath = decodeId(id);
+    const parts = relPath.split(path.sep).filter(Boolean);
+    const breadcrumbs = [];
+    let currentPath = "";
+
+    for (const part of parts) {
+      currentPath = currentPath ? path.join(currentPath, part) : part;
+      breadcrumbs.push({
+        id: encodeId(currentPath),
+        name: part,
+      });
+    }
+
+    res.json(breadcrumbs);
+  } catch {
+    res.status(500).json([]);
+  }
+});
+
+/**
+ * POST /api/folders
+ * Create a new folder
+ */
+app.post("/api/folders", async (req, res) => {
+  const { name, parentId } = req.body;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({ error: "Folder name is required" });
+  }
+
+  try {
+    const parentRelPath = parentId ? decodeId(parentId) : "";
+    const safeName = sanitize(name.trim());
+    const newFolderPath = path.join(toPhysicalPath(parentRelPath), safeName);
+
+    await fs.mkdir(newFolderPath);
+    const stats = await fs.stat(newFolderPath);
+    const relPath = parentRelPath ? path.join(parentRelPath, safeName) : safeName;
+
+    log("POST", `/api/folders (${safeName})`);
+    res.status(201).json({
+      id: encodeId(relPath),
+      name: safeName,
+      isFolder: true,
+      parentId: parentId || null,
+      createdAt: stats.birthtime.toISOString(),
+    });
+  } catch (e) {
+    log("POST", "/api/folders", 500);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/**
+ * PATCH /api/files/:id/rename
+ * Rename a file or folder
+ */
+app.patch("/api/files/:id/rename", async (req, res) => {
+  const { name } = req.body;
+  const { id } = req.params;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({ error: "New name is required" });
+  }
+
+  try {
+    const oldRelPath = decodeId(id);
+    const parentRelPath = path.dirname(oldRelPath);
+    const physicalParent = toPhysicalPath(parentRelPath === "." ? "" : parentRelPath);
+
+    const oldPath = path.join(physicalParent, path.basename(oldRelPath));
+    const newPath = path.join(physicalParent, sanitize(name.trim()));
+
+    await fs.rename(oldPath, newPath);
+    log("PATCH", `/api/files/${id.slice(0, 8)}.../rename`);
+    res.json({ success: true });
+  } catch (e) {
+    log("PATCH", `/api/files/rename`, 500);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/**
+ * PATCH /api/files/:id/move
+ * Move a file or folder to a new parent
+ */
+app.patch("/api/files/:id/move", async (req, res) => {
+  const { parentId } = req.body;
+  const { id } = req.params;
+
+  try {
+    const sourceRelPath = decodeId(id);
+    const targetParentRelPath = parentId ? decodeId(parentId) : "";
+
+    const sourcePath = toPhysicalPath(sourceRelPath);
+    const targetPath = path.join(toPhysicalPath(targetParentRelPath), path.basename(sourceRelPath));
+
+    // Prevent moving folder into itself
+    if (targetParentRelPath.startsWith(sourceRelPath)) {
+      return res.status(400).json({ error: "Cannot move a folder into itself" });
+    }
+
+    await fs.rename(sourcePath, targetPath);
+    log("PATCH", `/api/files/${id.slice(0, 8)}.../move`);
+    res.json({ success: true });
+  } catch (e) {
+    log("PATCH", "/api/files/move", 500);
+    res.status(500).json({ error: "Move failed" });
+  }
+});
+
+/**
+ * DELETE /api/files/:id
+ * Delete a file or folder permanently
+ */
+app.delete("/api/files/:id", async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const relPath = decodeId(id);
+    const physicalPath = toPhysicalPath(relPath);
+    await fs.rm(physicalPath, { recursive: true, force: true });
+    log("DELETE", `/api/files/${id.slice(0, 8)}...`);
+    res.json({ success: true });
+  } catch {
+    res.status(500).json({ error: "Delete failed" });
+  }
+});
+
+/**
+ * POST /api/upload
+ * Direct batch upload (for small/medium files)
+ */
+app.post("/api/upload", directUpload.any(), async (req, res) => {
+  if (!req.files || req.files.length === 0) {
+    return res.status(400).json({ error: "No files uploaded" });
+  }
+  log("POST", `/api/upload (${req.files.length} files)`);
+  res.status(201).json({ message: "Upload complete", count: req.files.length });
+});
+
+/**
+ * POST /api/upload-chunk
+ * Chunked upload for large files
+ */
+app.post("/api/upload-chunk", chunkUpload.single("chunk"), async (req, res) => {
+  const { originalname, totalChunks, chunkIndex, parentId, uploadId, relativePath } = req.body;
+
+  if (!req.file) {
+    return res.status(400).json({ error: "No chunk data" });
+  }
+
+  const safeName = sanitize(originalname);
+  const sessionId = uploadId || crypto.createHash("md5").update(`${safeName}-${parentId}`).digest("hex");
+  const chunkDir = path.join(TEMP_DIR, sessionId);
+
+  try {
+    await fs.mkdir(chunkDir, { recursive: true });
+    const chunkPath = path.join(chunkDir, `part-${chunkIndex}`);
+    await fs.rename(req.file.path, chunkPath);
+
+    const parts = await fs.readdir(chunkDir);
+
+    // All chunks received — assemble file
+    if (parts.length === Number(totalChunks)) {
+      setImmediate(async () => {
+        try {
+          const targetParent = parentId ? decodeId(parentId) : "";
+          let relativeDir = "";
+
+          if (relativePath) {
+            const pathParts = relativePath.split("/").filter(p => p && p !== ".");
+            pathParts.pop();
+            if (pathParts.length > 0) {
+              relativeDir = pathParts.map(p => sanitize(p)).join(path.sep);
+            }
+          }
+
+          const targetDir = relativeDir
+            ? path.join(toPhysicalPath(targetParent), relativeDir)
+            : toPhysicalPath(targetParent);
+
+          if (relativeDir) await fs.mkdir(targetDir, { recursive: true });
+
+          const finalPath = path.join(targetDir, safeName);
+
+          if (Number(totalChunks) === 1) {
+            await fs.rename(path.join(chunkDir, "part-0"), finalPath);
+          } else {
+            const writeStream = fsSync.createWriteStream(finalPath);
+            for (let i = 0; i < Number(totalChunks); i++) {
+              const partPath = path.join(chunkDir, `part-${i}`);
+              const data = await fs.readFile(partPath);
+              writeStream.write(data);
+              await fs.unlink(partPath).catch(() => {});
+            }
+            writeStream.end();
+          }
+
+          await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+          log("POST", `/api/upload-chunk [assembled: ${safeName}]`);
+        } catch (e) {
+          console.error("Chunk assembly failed:", e.message);
+        }
+      });
+
+      return res.status(201).json({ message: "Assembly started" });
+    }
+
+    res.json({ message: "Chunk received", index: chunkIndex });
+  } catch (e) {
+    console.error("Chunk upload error:", e.message);
+    res.status(500).json({ error: "Chunk upload failed" });
+  }
+});
+
+/**
+ * GET /api/upload-status/:fileName
+ * Check upload progress (placeholder for resume support)
+ */
+app.get("/api/upload-status/:fileName", (req, res) => {
+  res.json({ uploadedChunks: [] });
+});
+
+/**
+ * POST /api/files/copy
+ * Copy files/folders to a target directory
+ */
+app.post("/api/files/copy", async (req, res) => {
+  const { itemIds, targetParentId } = req.body;
+
+  try {
+    const targetRelPath = targetParentId ? decodeId(targetParentId) : "";
+    const targetDir = toPhysicalPath(targetRelPath);
+
+    for (const id of itemIds) {
+      const sourceRelPath = decodeId(id);
+      const sourcePath = toPhysicalPath(sourceRelPath);
+      const baseName = path.basename(sourceRelPath);
+
+      const uniqueName = await getUniqueName(targetDir, baseName);
+      await fs.cp(sourcePath, path.join(targetDir, uniqueName), { recursive: true });
+    }
+
+    log("POST", `/api/files/copy (${itemIds.length} items)`);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ error: "Copy failed" });
+  }
+});
+
+/**
+ * GET /api/download-folder/:id
+ * Download a folder as a zip archive
+ */
 app.get("/api/download-folder/:id", async (req, res) => {
-    try {
-        const relPath = decodeId(req.params.id);
-        const name = path.basename(relPath);
-        
-        const entries = await getZipFileList([{ id: req.params.id }]);
-        const totalSize = calculateTotalZipSize(entries);
+  try {
+    const relPath = decodeId(req.params.id);
+    const name = path.basename(relPath);
 
-        res.set('Content-Type', 'application/zip');
-        res.set('Content-Disposition', `attachment; filename="${name}.zip"`);
-        res.set('Content-Length', totalSize.toString());
+    res.set("Content-Type", "application/zip");
+    res.set("Content-Disposition", `attachment; filename="${name}.zip"`);
 
-        const archive = archiver("zip", { zlib: { level: 0 } });
-        archive.on("error", e => console.error(e));
-        archive.pipe(res);
-        
-        for (const entry of entries) {
-            archive.file(entry.physicalPath, { name: entry.archivePath });
-        }
-        archive.finalize();
-    } catch (e) {
-        if (!res.headersSent) res.status(500).send("Error");
-    }
+    const archive = archiver("zip", { zlib: { level: 1 } });
+    archive.on("error", (e) => console.error("Archive error:", e));
+    archive.pipe(res);
+    archive.directory(toPhysicalPath(relPath), name);
+    await archive.finalize();
+
+    log("GET", `/api/download-folder/${name}`);
+  } catch (e) {
+    if (!res.headersSent) res.status(500).send("Download failed");
+  }
 });
 
-// Bulk Download
+/**
+ * POST /api/download-zip
+ * Download multiple items as a zip archive
+ */
 app.post("/api/download-zip", async (req, res) => {
-    let { itemIds } = req.body;
-    // Handle form submission where itemIds might be JSON string
-    if (typeof itemIds === 'string') {
-        try { itemIds = JSON.parse(itemIds); } catch {}
-    }
-    try {
-        const items = itemIds.map(id => ({ id }));
-        const entries = await getZipFileList(items);
-        const totalSize = calculateTotalZipSize(entries);
+  let { itemIds } = req.body;
 
-        res.set('Content-Type', 'application/zip');
-        res.set('Content-Disposition', `attachment; filename="download.zip"`);
-        res.set('Content-Length', totalSize.toString());
+  if (typeof itemIds === "string") {
+    try { itemIds = JSON.parse(itemIds); } catch { return res.status(400).json({ error: "Invalid data" }); }
+  }
 
-        const archive = archiver("zip", { zlib: { level: 0 } });
-        archive.on("error", e => console.error(e));
-        archive.pipe(res);
-        
-        for (const entry of entries) {
-            archive.file(entry.physicalPath, { name: entry.archivePath });
+  try {
+    res.set("Content-Type", "application/zip");
+    res.set("Content-Disposition", `attachment; filename="download.zip"`);
+
+    const archive = archiver("zip", { zlib: { level: 1 } });
+    archive.on("error", (e) => console.error("Archive error:", e));
+    archive.pipe(res);
+
+    for (const id of itemIds) {
+      const relPath = decodeId(id);
+      const fullPath = toPhysicalPath(relPath);
+      const name = path.basename(relPath);
+
+      try {
+        const stats = await fs.stat(fullPath);
+        if (stats.isDirectory()) {
+          archive.directory(fullPath, name);
+        } else {
+          archive.file(fullPath, { name });
         }
-        archive.finalize();
-    } catch (e) {
-        if (!res.headersSent) res.status(500).send("Error");
+      } catch {
+        // Skip items that no longer exist
+      }
     }
+
+    await archive.finalize();
+    log("POST", `/api/download-zip (${itemIds.length} items)`);
+  } catch (e) {
+    if (!res.headersSent) res.status(500).send("Download failed");
+  }
 });
 
-// Download Single File
+/**
+ * GET /api/files/:id/download
+ * Download a single file
+ */
 app.get("/api/files/:id/download", async (req, res) => {
-    try {
-        const relPath = decodeId(req.params.id);
-        const fullPath = getPhysicalPath(relPath);
-        res.download(fullPath, path.basename(relPath));
-    } catch {
-        res.status(404).send("File not found");
-    }
+  try {
+    const relPath = decodeId(req.params.id);
+    const fullPath = toPhysicalPath(relPath);
+    const fileName = path.basename(relPath);
+    
+    log("GET", `/api/files/download (${fileName})`);
+    res.download(fullPath, fileName);
+  } catch {
+    res.status(404).json({ error: "File not found" });
+  }
 });
 
-// Sync (Dummy)
-app.post("/api/sync", (req, res) => res.json({ message: "No sync needed (FS mode)" }));
+/**
+ * POST /api/sync
+ * Placeholder for sync functionality
+ */
+app.post("/api/sync", (req, res) => {
+  log("POST", "/api/sync");
+  res.json({ message: "Sync complete (filesystem mode)" });
+});
 
+// ─── SPA Fallback ─────────────────────────────────────────────────────────────
+
+if (fsSync.existsSync(CLIENT_BUILD)) {
+  app.get("*", (req, res) => {
+    res.sendFile(path.join(CLIENT_BUILD, "index.html"));
+  });
+}
+
+// ─── Error Handler ────────────────────────────────────────────────────────────
+
+app.use((err, req, res, next) => {
+  console.error("\x1b[31mError:\x1b[0m", err.message);
+  res.status(err.status || 500).json({
+    error: process.env.NODE_ENV === "production" ? "Internal server error" : err.message,
+  });
+});
+
+// ─── Server Start ─────────────────────────────────────────────────────────────
 
 const startServer = (port) => {
-  app.listen(port, () => {
-    console.log(`\x1b[32m%s\x1b[0m`, `FileHost FS-Mode is LIVE`);
-    console.log(`URL: http://localhost:${port}`);
-  }).on('error', (err) => {
-    if (err.code === 'EADDRINUSE') {
-      console.log(`Port ${port} is busy, trying ${port + 1}...`);
+  const server = app.listen(port, () => {
+    console.log("");
+    console.log("  \x1b[36m┌─────────────────────────────────────┐\x1b[0m");
+    console.log("  \x1b[36m│\x1b[0m                                     \x1b[36m│\x1b[0m");
+    console.log("  \x1b[36m│\x1b[0m   \x1b[1m\x1b[32mShare\x1b[0m is running                  \x1b[36m│\x1b[0m");
+    console.log(`  \x1b[36m│\x1b[0m   \x1b[90mLocal:\x1b[0m   http://localhost:${port}     \x1b[36m│\x1b[0m`);
+    console.log("  \x1b[36m│\x1b[0m                                     \x1b[36m│\x1b[0m");
+    console.log("  \x1b[36m└─────────────────────────────────────┘\x1b[0m");
+    console.log("");
+  });
+
+  server.on("error", (err) => {
+    if (err.code === "EADDRINUSE") {
+      console.log(`\x1b[33mPort ${port} busy, trying ${port + 1}...\x1b[0m`);
       startServer(port + 1);
-    } else { console.error(err); }
+    } else {
+      console.error("\x1b[31mServer error:\x1b[0m", err);
+    }
   });
 };
 
-startServer(81);
+startServer(PORT);
