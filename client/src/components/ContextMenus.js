@@ -1,6 +1,6 @@
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Plus, Trash2, Folder, Download, Edit, Copy as CopyIcon, Scissors } from "lucide-react";
+import { Plus, Trash2, FolderUp, Download, Edit, Copy as CopyIcon, Scissors, ClipboardPaste } from "lucide-react";
 
 const ContextMenus = ({ contextMenu, setContextMenu, setModalType, setInputValue, setActiveItem, handleDownload, handleBulkDownload, selectedIds, clipboard, onCopy, onCut, onPaste }) => {
   if (!contextMenu) return null;
@@ -16,16 +16,17 @@ const ContextMenus = ({ contextMenu, setContextMenu, setModalType, setInputValue
         }}
       />
       <motion.div
-        initial={{ opacity: 0, scale: 0.95, y: -10 }}
+        initial={{ opacity: 0, scale: 0.95, y: -5 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95 }}
+        transition={{ duration: 0.15, ease: "easeOut" }}
         style={{ top: contextMenu.y, left: contextMenu.x }}
-        className="fixed z-[70] w-60 bg-white dark:bg-slate-900 shadow-2xl rounded-2xl border border-slate-100 dark:border-slate-800 overflow-hidden ring-1 ring-black/5"
+        className="fixed z-[70] w-56 bg-white dark:bg-surface-900 shadow-elevated rounded-xl border border-surface-200/80 dark:border-surface-700/50 overflow-hidden p-1.5"
       >
         {contextMenu.type === "global" ? (
-          <div className="p-2 space-y-1 bg-slate-900">
-             <div className="px-3 py-2 text-[10px] font-black uppercase text-slate-400 tracking-widest border-b border-slate-800/50 mb-1">
-              Directory
+          <div className="space-y-0.5">
+            <div className="px-3 py-1.5 text-[11px] font-semibold uppercase text-surface-400 tracking-wider">
+              Actions
             </div>
             <button
               onClick={() => {
@@ -33,98 +34,88 @@ const ContextMenus = ({ contextMenu, setContextMenu, setModalType, setInputValue
                 setModalType("folder");
                 setContextMenu(null);
               }}
-              className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-800 text-blue-500 transition-colors"
+              className="ctx-btn text-primary-600 dark:text-primary-400"
             >
-              <Plus size={18} />
-              <span className="text-xs font-bold">New Folder</span>
+              <Plus size={16} />
+              <span>New Folder</span>
             </button>
-            <div className="h-px bg-slate-800 mx-2 my-1" />
             <button
               onClick={() => document.getElementById("file-input-context").click()}
-              className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-800 text-slate-300 transition-colors"
+              className="ctx-btn"
             >
-              <Folder size={18} />
-              <span className="text-xs font-bold">Upload Files</span>
+              <FolderUp size={16} />
+              <span>Upload Files</span>
             </button>
-            {/* PASTE OPTION */}
-             <div className="h-px bg-slate-800 mx-2 my-1" />
-             <button
-                disabled={!clipboard || clipboard.items.length === 0}
-                onClick={onPaste}
-                className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors ${!clipboard || clipboard.items.length === 0 ? "opacity-50 cursor-not-allowed text-slate-600" : "hover:bg-slate-800 text-green-500"}`}
+            <div className="h-px bg-surface-100 dark:bg-surface-800 mx-2 my-1" />
+            <button
+              disabled={!clipboard || clipboard.items.length === 0}
+              onClick={onPaste}
+              className={`ctx-btn ${!clipboard || clipboard.items.length === 0 ? "opacity-40 cursor-not-allowed" : "text-green-600 dark:text-green-400"}`}
             >
-                 <Edit size={18} /> {/* Icon placeholder */}
-                 <span className="text-xs font-bold">Paste</span>
+              <ClipboardPaste size={16} />
+              <span>Paste</span>
             </button>
           </div>
         ) : (
-
           <>
-            <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-100 dark:border-slate-800">
-              <p className="text-xs font-bold truncate dark:text-white">
-                {selectedIds.size > 1 && selectedIds.has(contextMenu.item.id) 
-                  ? `${selectedIds.size} Items Selected` 
+            <div className="px-3 py-2 mb-1">
+              <p className="text-xs font-medium text-surface-500 truncate">
+                {selectedIds.size > 1 && selectedIds.has(contextMenu.item.id)
+                  ? `${selectedIds.size} items selected`
                   : contextMenu.item.name}
               </p>
             </div>
-            <div className="p-2 space-y-1">
+            <div className="space-y-0.5">
               <button
                 onClick={() => {
-                   if (selectedIds.size > 1 && selectedIds.has(contextMenu.item.id)) handleBulkDownload();
-                   else handleDownload(contextMenu.item);
+                  if (selectedIds.size > 1 && selectedIds.has(contextMenu.item.id)) handleBulkDownload();
+                  else handleDownload(contextMenu.item);
                 }}
-                className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors"
+                className="ctx-btn"
               >
-                <Download size={18} />
-                <span className="text-xs font-bold">
-                    {selectedIds.size > 1 && selectedIds.has(contextMenu.item.id) ? "Download All" : "Download"}
-                </span>
+                <Download size={16} />
+                <span>{selectedIds.size > 1 && selectedIds.has(contextMenu.item.id) ? "Download All" : "Download"}</span>
               </button>
-              
-              {/* Rename only allowed for single selection */}
+
               {!(selectedIds.size > 1 && selectedIds.has(contextMenu.item.id)) && (
-                  <button
-                    onClick={() => {
-                      setInputValue(contextMenu.item.name);
-                      setActiveItem(contextMenu.item);
-                      setModalType("rename");
-                      setContextMenu(null);
-                    }}
-                    className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors"
-                  >
-                    <Edit size={18} />
-                    <span className="text-xs font-bold">Rename</span>
-                  </button>
+                <button
+                  onClick={() => {
+                    setInputValue(contextMenu.item.name);
+                    setActiveItem(contextMenu.item);
+                    setModalType("rename");
+                    setContextMenu(null);
+                  }}
+                  className="ctx-btn"
+                >
+                  <Edit size={16} />
+                  <span>Rename</span>
+                </button>
               )}
-              
-              <div className="h-px bg-slate-100 dark:bg-slate-800 mx-2 my-1" />
-              
-              <button
-                onClick={() => onCopy(contextMenu.item)}
-                className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors"
-              >
-                <CopyIcon size={18} />
-                <span className="text-xs font-bold">Copy</span>
+
+              <div className="h-px bg-surface-100 dark:bg-surface-800 mx-2 my-1" />
+
+              <button onClick={() => onCopy(contextMenu.item)} className="ctx-btn">
+                <CopyIcon size={16} />
+                <span>Copy</span>
               </button>
-              
-               <button
-                onClick={() => onCut(contextMenu.item)}
-                className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors"
-              >
-                <Scissors size={18} />
-                <span className="text-xs font-bold">Cut</span>
+
+              <button onClick={() => onCut(contextMenu.item)} className="ctx-btn">
+                <Scissors size={16} />
+                <span>Cut</span>
               </button>
-              <div className="h-px bg-slate-100 dark:bg-slate-800 mx-2 my-1" />
+
+              <div className="h-px bg-surface-100 dark:bg-surface-800 mx-2 my-1" />
+
               <button
                 onClick={() => {
                   setActiveItem(contextMenu.item);
                   setModalType("delete");
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-red-500/10 text-red-500 transition-colors"
+                className="ctx-btn text-red-500 hover:bg-red-50 dark:hover:bg-red-950/20"
               >
-                <Trash2 size={18} />
-                <span className="text-xs font-bold">Remove Permanently</span>
+                <Trash2 size={16} />
+                <span>Delete</span>
               </button>
             </div>
           </>
