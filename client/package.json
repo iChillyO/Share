@@ -24,6 +24,7 @@
     "tailwind-merge": "^3.4.0",
     "web-vitals": "^2.1.4"
   },
+  "proxy": "http://localhost:3001",
   "scripts": {
     "start": "cross-env PORT=81 react-scripts start",
     "build": "react-scripts build",
